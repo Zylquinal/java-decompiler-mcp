@@ -1,0 +1,214 @@
+package com.zylquinal.decompiler.host;
+
+import com.fasterxml.jackson.core.JsonProcessingException;
+import com.zylquinal.decompiler.common.JsonSupport;
+import com.zylquinal.decompiler.common.WorkerFile;
+import com.zylquinal.decompiler.common.WorkerRequest;
+import com.zylquinal.decompiler.common.WorkerResponse;
+
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.Collection;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+
+public final class ToolService {
+    private static final Set<String> ALLOWED_OPTIONS = Set.of(
+            "decompile-generics", "decompile-preview", "rename-members", "include-runtime",
+            "include-classpath", "thread-count", "preferred-line-length", "remove-synthetic",
+            "decompiler-comments", "dump-exception-on-error", "use-lvt-names", "use-method-parameters",
+            "kt-enable", "variable-renaming", "log-level");
+    private static final Set<String> FERNFLOWER_OPTIONS = Set.of(
+            "decompile-generics", "rename-members", "include-classpath", "include-runtime",
+            "remove-synthetic", "use-lvt-names", "use-method-parameters", "log-level");
+
+    private final ServerConfig config;
+    private final PathPolicy pathPolicy;
+    private final InputInspector inspector;
+    private final WorkerRunner workerRunner;
+    private final ResultStore resultStore;
+
+    public ToolService(ServerConfig config) {
+        this.config = config;
+        this.pathPolicy = new PathPolicy(config.allowedRoots());
+        this.inspector = new InputInspector();
+        this.workerRunner = new WorkerRunner(config);
+        this.resultStore = new ResultStore();
+    }
+
+    public String inspectInput(Map<String, Object> arguments) {
+        Path source = pathPolicy.validateInput(string(arguments, "source", null));
+        String prefix = string(arguments, "prefix", null);
+        int offset = integer(arguments, "offset", 0, 0, config.maxClasses());
+        int limit = integer(arguments, "limit", 20, 1, 100);
+        InputInspector.Inspection inspection = inspector.inspect(source, prefix, offset, limit, config.maxClasses());
+        return json(Map.of(
+                "source", inspection.source(),
+                "totalClasses", inspection.totalClasses(),
+                "entries", inspection.entries(),
+                "hasMore", inspection.hasMore(),
+                "nextOffset", inspection.nextOffset() == null ? "" : inspection.nextOffset()));
+    }
+
+    public String decompile(Map<String, Object> arguments) {
+        Backend backend = Backend.parse(string(arguments, "backend", null));
+        Path source = pathPolicy.validateInput(string(arguments, "source", null));
+        List<Path> libraries = pathPolicy.validateLibraries(arguments.get("libraries") instanceof Collection<?> values
+                ? new ArrayList<>(values) : List.of());
+        String className = string(arguments, "className", null);
+        String classPrefix = string(arguments, "classPrefix", null);
+        String method = string(arguments, "method", null);
+        if (className != null && classPrefix != null) {
+            throw new ValidationException("INVALID_TARGET", "use className or classPrefix, not both");
+        }
+        if (className == null && classPrefix == null && !source.getFileName().toString().endsWith(".class")) {
+            throw new ValidationException("INVALID_TARGET", "className or classPrefix is required for archive and directory inputs");
+        }
+        className = normalizeTarget(className);
+        classPrefix = normalizeTarget(classPrefix);
+        int maxOutputChars = integer(arguments, "maxOutputChars", config.maxOutputChars(), 1_000, 2_000_000);
+        int maxFiles = integer(arguments, "maxFiles", config.maxFiles(), 1, config.maxFiles());
+        Map<String, Object> options = options(arguments.get("options"), backend);
+        if (backend == Backend.FERNFLOWER && method != null) {
+            throw new ValidationException("UNSUPPORTED_OPTION", "Fernflower does not support method selection through its current public CLI");
+        }
+        preflightTarget(source, className == null ? classPrefix : className, maxFiles);
+
+        WorkerRequest request = new WorkerRequest(1, "decompile", source.toString(),
+                libraries.stream().map(Path::toString).toList(), className, method, classPrefix, options,
+                maxOutputChars, maxFiles);
+        WorkerResponse response = workerRunner.run(backend, request);
+        String resultId = resultStore.put(response.backend(), response.version(), response.files());
+        Map<String, Object> output = new LinkedHashMap<>();
+        output.put("resultId", resultId);
+        output.put("backend", response.backend());
+        output.put("version", response.version());
+        output.put("source", source.toString());
+        output.put("files", response.files().stream().map(this::fileMap).toList());
+        output.put("warnings", response.warnings());
+        output.put("truncated", response.warnings().stream().anyMatch(w -> w.toLowerCase().contains("truncat")));
+        return json(output);
+    }
+
+    public String readResult(Map<String, Object> arguments) {
+        String resultId = string(arguments, "resultId", null);
+        ResultStore.StoredResult result = resultStore.get(resultId);
+        int offset = integer(arguments, "offset", 0, 0, Integer.MAX_VALUE);
+        int limit = integer(arguments, "maxChars", 20_000, 1, 100_000);
+        String text = result.text();
+        int from = Math.min(offset, text.length());
+        int to = Math.min(from + limit, text.length());
+        return json(Map.of(
+                "resultId", result.id(),
+                "backend", result.backend(),
+                "version", result.version(),
+                "offset", from,
+                "content", text.substring(from, to),
+                "hasMore", to < text.length(),
+                "nextOffset", to < text.length() ? to : ""));
+    }
+
+    public String capabilities() {
+        return json(Map.of(
+                "backends", List.of("vineflower", "fernflower"),
+                "vineflowerWorker", config.vineflowerWorker().toString(),
+                "fernflowerWorker", config.fernflowerWorker().toString(),
+                "allowedRoots", config.allowedRoots().stream().map(Path::toString).toList(),
+                "workerTimeoutSeconds", config.workerTimeout().toSeconds(),
+                "maxOutputChars", config.maxOutputChars(),
+                "maxFiles", config.maxFiles(),
+                "maxClasses", config.maxClasses()));
+    }
+
+    private void preflightTarget(Path source, String target, int maxFiles) {
+        if (target == null || source.getFileName().toString().endsWith(".class")) {
+            return;
+        }
+        InputInspector.Inspection inspection = inspector.inspect(source, target, 0, maxFiles, config.maxClasses());
+        if (inspection.totalClasses() == 0) {
+            throw new ValidationException("TARGET_NOT_FOUND", "no classes match the requested target");
+        }
+        if (inspection.hasMore()) {
+            throw new ValidationException("TOO_MANY_TARGETS", "target matches more than maxFiles classes");
+        }
+    }
+
+    private Map<String, Object> options(Object raw, Backend backend) {
+        if (raw == null) {
+            return Map.of();
+        }
+        if (!(raw instanceof Map<?, ?> input)) {
+            throw new ValidationException("INVALID_OPTIONS", "options must be an object");
+        }
+        Map<String, Object> options = new LinkedHashMap<>();
+        for (Map.Entry<?, ?> entry : input.entrySet()) {
+            if (!(entry.getKey() instanceof String key) || !ALLOWED_OPTIONS.contains(key)) {
+                throw new ValidationException("INVALID_OPTION", "unsupported decompiler option: " + entry.getKey());
+            }
+            if (backend == Backend.FERNFLOWER && !FERNFLOWER_OPTIONS.contains(key)) {
+                throw new ValidationException("UNSUPPORTED_OPTION", "option is not supported by Fernflower: " + key);
+            }
+            Object value = entry.getValue();
+            if (!(value instanceof String || value instanceof Number || value instanceof Boolean)) {
+                throw new ValidationException("INVALID_OPTION", "option values must be strings, numbers, or booleans");
+            }
+            options.put(key, value);
+        }
+        return Map.copyOf(options);
+    }
+
+    private static String normalizeTarget(String target) {
+        if (target == null) {
+            return null;
+        }
+        String normalized = target.replace('.', '/');
+        if (normalized.endsWith(".class")) {
+            normalized = normalized.substring(0, normalized.length() - ".class".length());
+        }
+        return normalized;
+    }
+
+    private Map<String, Object> fileMap(WorkerFile file) {
+        return Map.of(
+                "entryName", file.entryName(),
+                "qualifiedName", file.qualifiedName(),
+                "content", file.content());
+    }
+
+    private static String string(Map<String, Object> arguments, String name, String defaultValue) {
+        Object value = arguments.get(name);
+        if (value == null) {
+            return defaultValue;
+        }
+        if (!(value instanceof String string) || string.isBlank()) {
+            throw new ValidationException("INVALID_ARGUMENT", name + " must be a non-empty string");
+        }
+        return string;
+    }
+
+    private static int integer(Map<String, Object> arguments, String name, int defaultValue, int minimum, int maximum) {
+        Object value = arguments.get(name);
+        if (value == null) {
+            return defaultValue;
+        }
+        if (!(value instanceof Number number)) {
+            throw new ValidationException("INVALID_ARGUMENT", name + " must be an integer");
+        }
+        int result = number.intValue();
+        if (result < minimum || result > maximum || number.doubleValue() != result) {
+            throw new ValidationException("INVALID_ARGUMENT", name + " must be between " + minimum + " and " + maximum);
+        }
+        return result;
+    }
+
+    private static String json(Object value) {
+        try {
+            return JsonSupport.mapper().writeValueAsString(value);
+        }
+        catch (JsonProcessingException exception) {
+            throw new IllegalStateException("unable to serialize tool result", exception);
+        }
+    }
+}
