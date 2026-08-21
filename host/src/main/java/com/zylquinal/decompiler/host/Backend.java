@@ -1,19 +1,33 @@
 package com.zylquinal.decompiler.host;
 
+import com.zylquinal.decompiler.common.BackendVersions;
+
 import java.util.Locale;
 
 public enum Backend {
-    VINEFLOWER("vineflower"),
-    FERNFLOWER("fernflower");
+    VINEFLOWER("vineflower", BackendVersions.VINEFLOWER, true),
+    FERNFLOWER("fernflower", BackendVersions.FERNFLOWER, false);
 
     private final String id;
+    private final String version;
+    private final boolean methodSelection;
 
-    Backend(String id) {
+    Backend(String id, String version, boolean methodSelection) {
         this.id = id;
+        this.version = version;
+        this.methodSelection = methodSelection;
     }
 
     public String id() {
         return id;
+    }
+
+    public String version() {
+        return version;
+    }
+
+    public boolean supportsMethodSelection() {
+        return methodSelection;
     }
 
     public static Backend parse(String value) {

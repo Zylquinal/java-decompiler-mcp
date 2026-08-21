@@ -4,7 +4,7 @@ plugins {
 
 allprojects {
     group = "com.zylquinal"
-    version = "0.1.0-SNAPSHOT"
+    version = "0.1.0"
 
     repositories {
         mavenCentral()
@@ -29,6 +29,10 @@ subprojects {
 
     tasks.withType<Test>().configureEach {
         useJUnitPlatform()
+    }
+
+    tasks.withType<JavaExec>().configureEach {
+        systemProperty("java-decompiler-mcp.version", project.version.toString())
     }
 
     dependencies {

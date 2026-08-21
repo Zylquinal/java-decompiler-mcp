@@ -1,7 +1,5 @@
 package com.zylquinal.decompiler.host;
 
-import com.fasterxml.jackson.core.JsonProcessingException;
-import com.zylquinal.decompiler.common.JsonSupport;
 import com.zylquinal.decompiler.common.WorkerFile;
 import com.zylquinal.decompiler.common.WorkerRequest;
 import com.zylquinal.decompiler.common.WorkerResponse;
@@ -38,21 +36,22 @@ public final class ToolService {
         this.resultStore = new ResultStore();
     }
 
-    public String inspectInput(Map<String, Object> arguments) {
+    public Map<String, Object> inspectInput(Map<String, Object> arguments) {
         Path source = pathPolicy.validateInput(string(arguments, "source", null));
         String prefix = string(arguments, "prefix", null);
         int offset = integer(arguments, "offset", 0, 0, config.maxClasses());
         int limit = integer(arguments, "limit", 20, 1, 100);
         InputInspector.Inspection inspection = inspector.inspect(source, prefix, offset, limit, config.maxClasses());
-        return json(Map.of(
-                "source", inspection.source(),
-                "totalClasses", inspection.totalClasses(),
-                "entries", inspection.entries(),
-                "hasMore", inspection.hasMore(),
-                "nextOffset", inspection.nextOffset() == null ? "" : inspection.nextOffset()));
+        Map<String, Object> output = new LinkedHashMap<>();
+        output.put("source", inspection.source());
+        output.put("totalClasses", inspection.totalClasses());
+        output.put("entries", inspection.entries());
+        output.put("hasMore", inspection.hasMore());
+        output.put("nextOffset", inspection.nextOffset());
+        return output;
     }
 
-    public String decompile(Map<String, Object> arguments) {
+    public Map<String, Object> decompile(Map<String, Object> arguments) {
         Backend backend = Backend.parse(string(arguments, "backend", null));
         Path source = pathPolicy.validateInput(string(arguments, "source", null));
         List<Path> libraries = pathPolicy.validateLibraries(arguments.get("libraries") instanceof Collection<?> values
@@ -89,10 +88,10 @@ public final class ToolService {
         output.put("files", response.files().stream().map(this::fileMap).toList());
         output.put("warnings", response.warnings());
         output.put("truncated", response.warnings().stream().anyMatch(w -> w.toLowerCase().contains("truncat")));
-        return json(output);
+        return output;
     }
 
-    public String readResult(Map<String, Object> arguments) {
+    public Map<String, Object> readResult(Map<String, Object> arguments) {
         String resultId = string(arguments, "resultId", null);
         ResultStore.StoredResult result = resultStore.get(resultId);
         int offset = integer(arguments, "offset", 0, 0, Integer.MAX_VALUE);
@@ -100,26 +99,67 @@ public final class ToolService {
         String text = result.text();
         int from = Math.min(offset, text.length());
         int to = Math.min(from + limit, text.length());
-        return json(Map.of(
-                "resultId", result.id(),
-                "backend", result.backend(),
-                "version", result.version(),
-                "offset", from,
-                "content", text.substring(from, to),
-                "hasMore", to < text.length(),
-                "nextOffset", to < text.length() ? to : ""));
+        Map<String, Object> output = new LinkedHashMap<>();
+        output.put("resultId", result.id());
+        output.put("backend", result.backend());
+        output.put("version", result.version());
+        output.put("offset", from);
+        output.put("content", text.substring(from, to));
+        output.put("hasMore", to < text.length());
+        output.put("nextOffset", to < text.length() ? to : null);
+        return output;
     }
 
-    public String capabilities() {
-        return json(Map.of(
-                "backends", List.of("vineflower", "fernflower"),
-                "vineflowerWorker", config.vineflowerWorker().toString(),
-                "fernflowerWorker", config.fernflowerWorker().toString(),
-                "allowedRoots", config.allowedRoots().stream().map(Path::toString).toList(),
+    public Map<String, Object> capabilities() {
+        Map<String, Object> workers = new LinkedHashMap<>();
+        workers.put("vineflower", workerMap(config.vineflowerWorker()));
+        workers.put("fernflower", workerMap(config.fernflowerWorker()));
+
+        Map<String, Object> backendFeatures = new LinkedHashMap<>();
+        for (Backend backend : Backend.values()) {
+            backendFeatures.put(backend.id(), Map.of(
+                    "version", backend.version(),
+                    "supportsMethodSelection", backend.supportsMethodSelection(),
+                    "supportedOptions", supportedOptions(backend)));
+        }
+
+        Map<String, Object> output = new LinkedHashMap<>();
+        output.put("backends", List.of("vineflower", "fernflower"));
+        output.put("backendFeatures", backendFeatures);
+        output.put("workers", workers);
+        output.put("vineflowerWorker", config.vineflowerWorker().toString());
+        output.put("fernflowerWorker", config.fernflowerWorker().toString());
+        output.put("allowedRoots", config.allowedRoots().stream().map(Path::toString).toList());
+        output.put("workerTimeoutSeconds", config.workerTimeout().toSeconds());
+        output.put("maxOutputChars", config.maxOutputChars());
+        output.put("maxFiles", config.maxFiles());
+        output.put("maxClasses", config.maxClasses());
+        output.put("limits", Map.of(
                 "workerTimeoutSeconds", config.workerTimeout().toSeconds(),
+                "workerMaxHeapMb", config.workerMaxHeapMb(),
                 "maxOutputChars", config.maxOutputChars(),
                 "maxFiles", config.maxFiles(),
                 "maxClasses", config.maxClasses()));
+        output.put("workflow", List.of(
+                "Call decompiler_inspect_input for archives and directories.",
+                "Pass exactly one of className or classPrefix to decompiler_decompile_class.",
+                "Use decompiler_read_result to retrieve large cached output."));
+        return output;
+    }
+
+    private Map<String, Object> workerMap(Path worker) {
+        return Map.of(
+                "path", worker.toString(),
+                "available", java.nio.file.Files.isRegularFile(worker)
+                        && (java.nio.file.Files.isExecutable(worker)
+                        || System.getProperty("os.name", "").toLowerCase().contains("win")));
+    }
+
+    private List<String> supportedOptions(Backend backend) {
+        return ALLOWED_OPTIONS.stream()
+                .filter(option -> backend != Backend.FERNFLOWER || FERNFLOWER_OPTIONS.contains(option))
+                .sorted()
+                .toList();
     }
 
     private void preflightTarget(Path source, String target, int maxFiles) {
@@ -203,12 +243,4 @@ public final class ToolService {
         return result;
     }
 
-    private static String json(Object value) {
-        try {
-            return JsonSupport.mapper().writeValueAsString(value);
-        }
-        catch (JsonProcessingException exception) {
-            throw new IllegalStateException("unable to serialize tool result", exception);
-        }
-    }
 }

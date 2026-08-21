@@ -135,15 +135,30 @@ The endpoint is `http://127.0.0.1:8080/mcp`. HTTP binds to loopback by default. 
 
 HTTP paths refer to the server machine's filesystem, not the MCP client's filesystem. The client must make the input available to the server through a shared mount or use a local stdio deployment.
 
+For an MCP client that supports streamable HTTP, configure the server URL as `http://127.0.0.1:8080/mcp`. When `DECOMPILER_HTTP_TOKEN` is set, send `Authorization: Bearer <token>` with MCP requests. Do not expose an unauthenticated non-loopback endpoint.
+
 ## Tools
 
 - `decompiler_inspect_input`: list class entries in a class file, archive, or directory.
 - `decompiler_decompile_class`: decompile a class or bounded package prefix with either backend. Archives and directories require `className` or `classPrefix`.
 - `decompiler_read_result`: read a bounded range from a cached result.
-- `decompiler_get_capabilities`: inspect configured backends and limits.
+- `decompiler_get_capabilities`: inspect backend versions, supported features and options, worker availability, allowed roots, and limits.
 
 Use `className` for one class or `classPrefix` for a bounded package/class prefix. Do not provide both.
 The `method` selector is supported by Vineflower; Fernflower's current public CLI does not expose method-level selection.
+
+### Agent Discovery
+
+MCP clients should use the server's protocol metadata rather than relying on this README:
+
+1. Read the `initialize` response. Its instructions describe the recommended `capabilities -> inspect -> decompile -> read_result` workflow.
+2. Read `tools/list`. Each tool includes parameter descriptions, input constraints, output schemas, and read-only annotations.
+3. Call `decompiler_get_capabilities` before choosing a backend or option. Use its feature matrix instead of guessing backend support.
+4. Call `decompiler_inspect_input` for archives and directories. Use an exact returned entry or a bounded prefix as the decompilation target.
+5. Call `decompiler_decompile_class`. Its structured result contains `resultId`, backend/version metadata, files, warnings, and a `truncated` flag.
+6. Call `decompiler_read_result` with `nextOffset` when the cached source text is larger than the requested range. A completed page has `hasMore: false` and `nextOffset: null`.
+
+All successful tool calls expose structured JSON content and also include JSON text content for clients that do not yet consume structured tool results. Tool errors use the structured shape `{ "errorCode": "...", "message": "..." }` and set `isError` to `true`.
 
 ## Configuration
 

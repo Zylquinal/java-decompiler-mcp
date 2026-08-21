@@ -1,5 +1,6 @@
 package com.zylquinal.decompiler.vineflower;
 
+import com.zylquinal.decompiler.common.BackendVersions;
 import com.zylquinal.decompiler.common.WorkerFile;
 import com.zylquinal.decompiler.common.WorkerIo;
 import com.zylquinal.decompiler.common.WorkerRequest;
@@ -15,7 +16,7 @@ import java.util.jar.Manifest;
 
 public final class VineflowerWorker {
     private static final String BACKEND = "vineflower";
-    private static final String VERSION = "1.12.0";
+    private static final String VERSION = BackendVersions.VINEFLOWER;
 
     private VineflowerWorker() {
     }

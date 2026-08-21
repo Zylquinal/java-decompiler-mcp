@@ -8,8 +8,16 @@ dependencies {
 
 application {
     mainClass = "com.zylquinal.decompiler.host.Main"
+    applicationDefaultJvmArgs = listOf("-Djava-decompiler-mcp.version=${project.version}")
 }
 
 tasks.named<JavaExec>("run") {
     standardInput = System.`in`
+}
+
+tasks.named<org.gradle.jvm.tasks.Jar>("jar") {
+    manifest {
+        attributes["Implementation-Title"] = "java-decompiler-mcp"
+        attributes["Implementation-Version"] = project.version
+    }
 }

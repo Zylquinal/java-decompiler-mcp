@@ -1,5 +1,6 @@
 package com.zylquinal.decompiler.fernflower;
 
+import com.zylquinal.decompiler.common.BackendVersions;
 import com.zylquinal.decompiler.common.WorkerFile;
 import com.zylquinal.decompiler.common.WorkerIo;
 import com.zylquinal.decompiler.common.WorkerRequest;
@@ -21,7 +22,7 @@ import org.jetbrains.java.decompiler.main.decompiler.ConsoleDecompiler;
 
 public final class FernflowerWorker {
     private static final String BACKEND = "fernflower";
-    private static final String VERSION = "253.31033.145";
+    private static final String VERSION = BackendVersions.FERNFLOWER;
     private static final Map<String, String> OPTION_NAMES = optionNames();
 
     private FernflowerWorker() {
