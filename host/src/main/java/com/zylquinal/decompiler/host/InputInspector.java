@@ -21,11 +21,7 @@ public final class InputInspector {
         }
         Predicate<String> matches = entry -> prefix == null || prefix.isBlank() || entry.startsWith(prefix);
         try {
-            List<String> entries = input.toFile().isDirectory()
-                    ? directoryEntries(input, matches, maxClasses)
-                    : input.getFileName().toString().toLowerCase(Locale.ROOT).endsWith(".class")
-                    ? standaloneClassEntry(input, matches)
-                    : archiveEntries(input, matches, maxClasses);
+            List<String> entries = classEntries(input, prefix, maxClasses);
             int from = Math.min(offset, entries.size());
             int to = Math.min(from + limit, entries.size());
             return new Inspection(input.toString(), entries.size(), entries.subList(from, to), to < entries.size(),
@@ -34,6 +30,19 @@ public final class InputInspector {
         catch (IOException exception) {
             throw new ValidationException("INSPECTION_FAILED", "input could not be inspected");
         }
+    }
+
+    public List<String> classEntries(Path input, String prefix, int maxClasses) throws IOException {
+        Predicate<String> matches = entry -> prefix == null || prefix.isBlank() || entry.startsWith(prefix);
+        return classEntries(input, matches, maxClasses);
+    }
+
+    public List<String> classEntries(Path input, Predicate<String> matches, int maxClasses) throws IOException {
+        return input.toFile().isDirectory()
+                ? directoryEntries(input, matches, maxClasses)
+                : input.getFileName().toString().toLowerCase(Locale.ROOT).endsWith(".class")
+                ? standaloneClassEntry(input, matches)
+                : archiveEntries(input, matches, maxClasses);
     }
 
     private List<String> directoryEntries(Path directory, Predicate<String> matches, int maxClasses) throws IOException {

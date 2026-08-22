@@ -3,6 +3,9 @@ package com.zylquinal.decompiler.host;
 import com.zylquinal.decompiler.common.WorkerFile;
 import com.zylquinal.decompiler.common.WorkerRequest;
 import com.zylquinal.decompiler.common.WorkerResponse;
+import com.google.re2j.Pattern;
+import com.google.re2j.PatternSyntaxException;
+import org.objectweb.asm.Opcodes;
 
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -13,6 +16,7 @@ import java.util.Map;
 import java.util.Set;
 
 public final class ToolService {
+    private static final int MAX_REGEX_LENGTH = 256;
     private static final Set<String> ALLOWED_OPTIONS = Set.of(
             "decompile-generics", "decompile-preview", "rename-members", "include-runtime",
             "include-classpath", "thread-count", "preferred-line-length", "remove-synthetic",
@@ -25,6 +29,7 @@ public final class ToolService {
     private final ServerConfig config;
     private final PathPolicy pathPolicy;
     private final InputInspector inspector;
+    private final ClassFileInspector classFileInspector;
     private final WorkerRunner workerRunner;
     private final ResultStore resultStore;
 
@@ -32,6 +37,7 @@ public final class ToolService {
         this.config = config;
         this.pathPolicy = new PathPolicy(config.allowedRoots());
         this.inspector = new InputInspector();
+        this.classFileInspector = new ClassFileInspector();
         this.workerRunner = new WorkerRunner(config);
         this.resultStore = new ResultStore();
     }
@@ -73,7 +79,7 @@ public final class ToolService {
         if (backend == Backend.FERNFLOWER && method != null) {
             throw new ValidationException("UNSUPPORTED_OPTION", "Fernflower does not support method selection through its current public CLI");
         }
-        preflightTarget(source, className == null ? classPrefix : className, maxFiles);
+        preflightTarget(source, className == null ? classPrefix : className, maxFiles, className != null);
 
         WorkerRequest request = new WorkerRequest(1, "decompile", source.toString(),
                 libraries.stream().map(Path::toString).toList(), className, method, classPrefix, options,
@@ -89,6 +95,219 @@ public final class ToolService {
         output.put("warnings", response.warnings());
         output.put("truncated", response.warnings().stream().anyMatch(w -> w.toLowerCase().contains("truncat")));
         return output;
+    }
+
+    public Map<String, Object> searchMethods(Map<String, Object> arguments) {
+        return searchMembers(arguments, true);
+    }
+
+    public Map<String, Object> searchFields(Map<String, Object> arguments) {
+        return searchMembers(arguments, false);
+    }
+
+    public Map<String, Object> getMethodCode(Map<String, Object> arguments) {
+        Backend backend = Backend.parse(string(arguments, "backend", null));
+        if (backend != Backend.VINEFLOWER) {
+            throw new ValidationException("UNSUPPORTED_OPTION", "Fernflower does not support method-only decompilation");
+        }
+        Path source = pathPolicy.validateInput(string(arguments, "source", null));
+        String className = normalizeTarget(string(arguments, "className", null));
+        String classPrefix = string(arguments, "classPrefix", null);
+        if (classPrefix != null) {
+            throw new ValidationException("INVALID_TARGET", "method-only decompilation requires an exact className");
+        }
+        if (className == null && !isClassFile(source)) {
+            throw new ValidationException("INVALID_TARGET", "className is required for archive and directory inputs");
+        }
+
+        String methodName = string(arguments, "methodName", null);
+        String descriptor = string(arguments, "descriptor", null);
+        int maxOutputChars = integer(arguments, "maxOutputChars", config.maxOutputChars(), 1_000, 2_000_000);
+        List<Path> libraries = pathPolicy.validateLibraries(arguments.get("libraries") instanceof Collection<?> values
+                ? new ArrayList<>(values) : List.of());
+        Map<String, Object> options = options(arguments.get("options"), backend);
+
+        ClassFileInspector.ClassInfo classInfo = classFileInspector.inspect(source, className, null, 1).getFirst();
+        ClassFileInspector.MethodInfo method = findMethod(classInfo, methodName, descriptor);
+        if (method.constructor() || method.staticInitializer()
+                || (method.access() & (Opcodes.ACC_ABSTRACT | Opcodes.ACC_NATIVE)) != 0) {
+            throw new ValidationException("UNSUPPORTED_METHOD", "Vineflower does not return a Java body for constructors, static initializers, abstract methods, or native methods");
+        }
+        String selector = classInfo.internalName() + "." + method.name() + method.descriptor();
+        WorkerRequest request = new WorkerRequest(1, "decompile", source.toString(),
+                libraries.stream().map(Path::toString).toList(), classInfo.internalName(), selector, null, options,
+                maxOutputChars, 1);
+        WorkerResponse response = workerRunner.run(backend, request);
+        WorkerFile sourceFile = response.files().stream()
+                .filter(file -> file.qualifiedName().equals(classInfo.qualifiedName())
+                        || file.qualifiedName().equals(classInfo.internalName()))
+                .findFirst()
+                .orElse(null);
+        if (sourceFile == null) {
+            throw new WorkerException("METHOD_SOURCE_NOT_FOUND", "worker did not return source for the selected method");
+        }
+
+        String content = MethodSourceExtractor.extract(sourceFile.content(), classInfo, method);
+        WorkerFile methodFile = new WorkerFile(sourceFile.entryName() + "#" + method.name(),
+                sourceFile.qualifiedName() + "#" + method.name(), content);
+        String resultId = resultStore.put(response.backend(), response.version(), List.of(methodFile));
+        Map<String, Object> output = new LinkedHashMap<>();
+        output.put("resultId", resultId);
+        output.put("backend", response.backend());
+        output.put("version", response.version());
+        output.put("source", source.toString());
+        output.put("className", classInfo.qualifiedName());
+        output.put("methodName", method.name());
+        output.put("descriptor", method.descriptor());
+        output.put("content", content);
+        output.put("warnings", response.warnings());
+        output.put("truncated", response.warnings().stream().anyMatch(w -> w.toLowerCase().contains("truncat")));
+        return output;
+    }
+
+    private Map<String, Object> searchMembers(Map<String, Object> arguments, boolean methods) {
+        Path source = pathPolicy.validateInput(string(arguments, "source", null));
+        String className = normalizeTarget(string(arguments, "className", null));
+        String classPrefix = normalizeTarget(string(arguments, "classPrefix", null));
+        if (className != null && classPrefix != null) {
+            throw new ValidationException("INVALID_TARGET", "use className or classPrefix, not both");
+        }
+        if (className == null && classPrefix == null && !isClassFile(source)) {
+            throw new ValidationException("INVALID_TARGET", "className or classPrefix is required for archive and directory inputs");
+        }
+
+        MemberFilter filter = memberFilter(arguments);
+        int offset = integer(arguments, "offset", 0, 0, Integer.MAX_VALUE);
+        int limit = integer(arguments, "limit", 100, 1, 500);
+        List<ClassFileInspector.ClassInfo> classes = classFileInspector.inspect(source, className, classPrefix, config.maxClasses());
+        List<Map<String, Object>> page = new ArrayList<>(limit);
+        long totalMatches = 0;
+        for (ClassFileInspector.ClassInfo classInfo : classes) {
+            if (methods) {
+                for (ClassFileInspector.MethodInfo method : classInfo.methods()) {
+                    if (filter.matches(method.name())) {
+                        if (totalMatches >= offset && page.size() < limit) {
+                            page.add(methodMap(classInfo, method));
+                        }
+                        totalMatches++;
+                    }
+                }
+            }
+            else {
+                for (ClassFileInspector.FieldInfo field : classInfo.fields()) {
+                    if (filter.matches(field.name())) {
+                        if (totalMatches >= offset && page.size() < limit) {
+                            page.add(fieldMap(classInfo, field));
+                        }
+                        totalMatches++;
+                    }
+                }
+            }
+        }
+
+        long nextOffset = (long) offset + page.size();
+        boolean hasMore = nextOffset < totalMatches;
+        Map<String, Object> output = new LinkedHashMap<>();
+        output.put("source", source.toString());
+        output.put("classesScanned", classes.size());
+        Object totalMatchesValue;
+        if (totalMatches <= Integer.MAX_VALUE) {
+            totalMatchesValue = Integer.valueOf((int) totalMatches);
+        }
+        else {
+            totalMatchesValue = Long.valueOf(totalMatches);
+        }
+        output.put("totalMatches", totalMatchesValue);
+        output.put("matches", page);
+        output.put("hasMore", hasMore);
+        output.put("nextOffset", hasMore ? numberValue(nextOffset) : null);
+        return output;
+    }
+
+    private MemberFilter memberFilter(Map<String, Object> arguments) {
+        String name = string(arguments, "name", null);
+        String regex = string(arguments, "nameRegex", null);
+        if (name != null && regex != null) {
+            throw new ValidationException("INVALID_FILTER", "use name or nameRegex, not both");
+        }
+        if (regex == null) {
+            return new MemberFilter(name, null);
+        }
+        if (regex.length() > MAX_REGEX_LENGTH) {
+            throw new ValidationException("INVALID_REGEX", "nameRegex must be at most 256 characters");
+        }
+        try {
+            return new MemberFilter(null, Pattern.compile(regex));
+        }
+        catch (PatternSyntaxException exception) {
+            throw new ValidationException("INVALID_REGEX", "nameRegex is not a valid RE2-compatible regular expression");
+        }
+    }
+
+    private static ClassFileInspector.MethodInfo findMethod(ClassFileInspector.ClassInfo classInfo,
+                                                             String methodName, String descriptor) {
+        List<ClassFileInspector.MethodInfo> candidates = classInfo.methods().stream()
+                .filter(method -> method.name().equals(methodName))
+                .filter(method -> descriptor == null || method.descriptor().equals(descriptor))
+                .toList();
+        if (candidates.isEmpty()) {
+            throw new ValidationException("METHOD_NOT_FOUND", "no method matches the requested name and descriptor");
+        }
+        if (candidates.size() > 1) {
+            throw new ValidationException("METHOD_AMBIGUOUS", "descriptor is required for overloaded methods");
+        }
+        return candidates.getFirst();
+    }
+
+    private static Map<String, Object> methodMap(ClassFileInspector.ClassInfo classInfo,
+                                                   ClassFileInspector.MethodInfo method) {
+        Map<String, Object> result = new LinkedHashMap<>();
+        result.put("className", classInfo.qualifiedName());
+        result.put("name", method.name());
+        result.put("descriptor", method.descriptor());
+        result.put("signature", method.signature());
+        result.put("exceptions", method.exceptions().stream().map(ToolService::qualifiedName).toList());
+        result.put("access", method.access());
+        result.put("modifiers", method.modifiers());
+        result.put("constructor", method.constructor());
+        result.put("staticInitializer", method.staticInitializer());
+        result.put("synthetic", method.synthetic());
+        result.put("bridge", method.bridge());
+        return result;
+    }
+
+    private static Map<String, Object> fieldMap(ClassFileInspector.ClassInfo classInfo,
+                                                  ClassFileInspector.FieldInfo field) {
+        Map<String, Object> result = new LinkedHashMap<>();
+        result.put("className", classInfo.qualifiedName());
+        result.put("name", field.name());
+        result.put("descriptor", field.descriptor());
+        result.put("signature", field.signature());
+        result.put("constantValue", field.constantValue());
+        result.put("access", field.access());
+        result.put("modifiers", field.modifiers());
+        result.put("synthetic", field.synthetic());
+        result.put("enumConstant", field.enumConstant());
+        return result;
+    }
+
+    private record MemberFilter(String exactName, Pattern pattern) {
+        private boolean matches(String value) {
+            return exactName == null && pattern == null
+                    || exactName != null && exactName.equals(value)
+                    || pattern != null && pattern.matcher(value).find();
+        }
+    }
+
+    private static String qualifiedName(String internalName) {
+        return internalName.replace('/', '.');
+    }
+
+    private static Object numberValue(long value) {
+        if (value <= Integer.MAX_VALUE) {
+            return Integer.valueOf((int) value);
+        }
+        return Long.valueOf(value);
     }
 
     public Map<String, Object> readResult(Map<String, Object> arguments) {
@@ -142,7 +361,9 @@ public final class ToolService {
                 "maxClasses", config.maxClasses()));
         output.put("workflow", List.of(
                 "Call decompiler_inspect_input for archives and directories.",
-                "Pass exactly one of className or classPrefix to decompiler_decompile_class.",
+                "Use decompiler_search_methods or decompiler_search_fields with name or nameRegex to locate declared members.",
+                "Pass exactly one of className or classPrefix to decompiler_decompile_class and the member search tools.",
+                "Use decompiler_get_method_code with Vineflower, methodName, and descriptor for one method body.",
                 "Use decompiler_read_result to retrieve large cached output."));
         return output;
     }
@@ -162,11 +383,12 @@ public final class ToolService {
                 .toList();
     }
 
-    private void preflightTarget(Path source, String target, int maxFiles) {
-        if (target == null || source.getFileName().toString().endsWith(".class")) {
+    private void preflightTarget(Path source, String target, int maxFiles, boolean exactClass) {
+        if (target == null || isClassFile(source)) {
             return;
         }
-        InputInspector.Inspection inspection = inspector.inspect(source, target, 0, maxFiles, config.maxClasses());
+        String inspectionPrefix = exactClass ? target + ".class" : target;
+        InputInspector.Inspection inspection = inspector.inspect(source, inspectionPrefix, 0, maxFiles, config.maxClasses());
         if (inspection.totalClasses() == 0) {
             throw new ValidationException("TARGET_NOT_FOUND", "no classes match the requested target");
         }
@@ -203,11 +425,20 @@ public final class ToolService {
         if (target == null) {
             return null;
         }
-        String normalized = target.replace('.', '/');
-        if (normalized.endsWith(".class")) {
+        String normalized = target.trim();
+        if (normalized.toLowerCase(java.util.Locale.ROOT).endsWith(".class")) {
             normalized = normalized.substring(0, normalized.length() - ".class".length());
         }
+        normalized = normalized.replace('.', '/');
+        while (normalized.endsWith("/")) {
+            normalized = normalized.substring(0, normalized.length() - 1);
+        }
         return normalized;
+    }
+
+    private static boolean isClassFile(Path source) {
+        return java.nio.file.Files.isRegularFile(source)
+                && source.getFileName().toString().toLowerCase(java.util.Locale.ROOT).endsWith(".class");
     }
 
     private Map<String, Object> fileMap(WorkerFile file) {

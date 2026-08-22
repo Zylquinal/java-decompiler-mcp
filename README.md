@@ -140,12 +140,16 @@ For an MCP client that supports streamable HTTP, configure the server URL as `ht
 ## Tools
 
 - `decompiler_inspect_input`: list class entries in a class file, archive, or directory.
+- `decompiler_search_methods`: list or search declared methods by exact name or Java regex in one class or a bounded package/class prefix.
+- `decompiler_search_fields`: list or search declared fields by exact name or Java regex in one class or a bounded package/class prefix.
+- `decompiler_get_method_code`: return only one Vineflower-decompiled Java method body. Use a JVM descriptor for overloaded methods.
 - `decompiler_decompile_class`: decompile a class or bounded package prefix with either backend. Archives and directories require `className` or `classPrefix`.
 - `decompiler_read_result`: read a bounded range from a cached result.
 - `decompiler_get_capabilities`: inspect backend versions, supported features and options, worker availability, allowed roots, and limits.
 
 Use `className` for one class or `classPrefix` for a bounded package/class prefix. Do not provide both.
-The `method` selector is supported by Vineflower; Fernflower's current public CLI does not expose method-level selection.
+Member search tools accept either an exact `name` or RE2-compatible `nameRegex` filter, plus `limit` and `offset` pagination. They report declared members, including constructors and synthetic/bridge members with flags.
+The `methodName` and optional JVM `descriptor` parameters on `decompiler_get_method_code` select one exact method. It is supported by Vineflower; Fernflower's current public CLI does not expose method-level selection.
 
 ### Agent Discovery
 
@@ -154,9 +158,11 @@ MCP clients should use the server's protocol metadata rather than relying on thi
 1. Read the `initialize` response. Its instructions describe the recommended `capabilities -> inspect -> decompile -> read_result` workflow.
 2. Read `tools/list`. Each tool includes parameter descriptions, input constraints, output schemas, and read-only annotations.
 3. Call `decompiler_get_capabilities` before choosing a backend or option. Use its feature matrix instead of guessing backend support.
-4. Call `decompiler_inspect_input` for archives and directories. Use an exact returned entry or a bounded prefix as the decompilation target.
-5. Call `decompiler_decompile_class`. Its structured result contains `resultId`, backend/version metadata, files, warnings, and a `truncated` flag.
-6. Call `decompiler_read_result` with `nextOffset` when the cached source text is larger than the requested range. A completed page has `hasMore: false` and `nextOffset: null`.
+4. Call `decompiler_inspect_input` for archives and directories. Use an exact returned entry or a bounded prefix as the target.
+5. Call `decompiler_search_methods` or `decompiler_search_fields` to locate declared members. Use `name` for exact matching or `nameRegex` for Java regular expressions, never both.
+6. Call `decompiler_get_method_code` with the selected class, method name, and descriptor to retrieve only a Vineflower-decompiled method body.
+7. Call `decompiler_decompile_class` when full class or package source is needed. Its structured result contains `resultId`, backend/version metadata, files, warnings, and a `truncated` flag.
+8. Call `decompiler_read_result` with `nextOffset` when a paginated search or cached source text has more content. A completed page has `hasMore: false` and `nextOffset: null`.
 
 All successful tool calls expose structured JSON content and also include JSON text content for clients that do not yet consume structured tool results. Tool errors use the structured shape `{ "errorCode": "...", "message": "..." }` and set `isError` to `true`.
 

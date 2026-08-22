@@ -36,6 +36,21 @@ class DiscoverabilityContractTest {
                 "resultId", "backend", "version", "source", "files", "warnings", "truncated"));
         assertRequired(Main.readResultOutputSchema(), List.of(
                 "resultId", "backend", "version", "offset", "content", "hasMore", "nextOffset"));
+        assertRequired(Main.memberSearchOutputSchema(Main.methodMemberSchema()), List.of(
+                "source", "classesScanned", "totalMatches", "matches", "hasMore", "nextOffset"));
+        assertRequired(Main.methodCodeOutputSchema(), List.of(
+                "resultId", "backend", "version", "source", "className", "methodName", "descriptor",
+                "content", "warnings", "truncated"));
+    }
+
+    @Test
+    void memberSearchSchemasDescribeMutuallyExclusiveFiltersAndTargets() {
+        Map<String, Object> schema = Main.memberSearchSchema("methods");
+
+        assertEquals(List.of("source"), schema.get("required"));
+        assertEquals(false, schema.get("additionalProperties"));
+        assertTrue(((List<?>) schema.get("allOf")).getFirst() instanceof Map<?, ?>);
+        assertEquals(List.of("className", "classPrefix"), ((Map<?, ?>) schema.get("not")).get("required"));
     }
 
     @Test

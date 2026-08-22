@@ -109,13 +109,25 @@ public final class Main {
         }
         return builder
                 .serverInfo(SERVER_NAME, SERVER_VERSION)
-                .instructions("Workflow: call decompiler_get_capabilities first, then use decompiler_inspect_input for archives or directories, then call decompiler_decompile_class with exactly one of className or classPrefix. Paths refer to the server filesystem. Use decompiler_read_result when decompilation output is large. Vineflower supports method selection; Fernflower does not.")
+                .instructions("Workflow: call decompiler_get_capabilities first, then use decompiler_inspect_input for archives or directories. Use decompiler_search_methods or decompiler_search_fields to find members, decompiler_get_method_code for Vineflower method source, and decompiler_decompile_class for full source. Use decompiler_read_result when output is large. Paths refer to the server filesystem. Fernflower does not support method-only decompilation.")
                 .requestTimeout(config.workerTimeout().multipliedBy(3).plusSeconds(5))
                 .capabilities(McpSchema.ServerCapabilities.builder().tools(true).logging().build())
                 .toolCall(tool("decompiler_inspect_input",
                                 "List class entries from a server-local .class file, archive, or directory. Use this before decompiling an archive or directory to discover an exact className or bounded classPrefix.",
                                 inspectSchema(), inspectOutputSchema(), readOnlyAnnotations()),
                         (exchange, request) -> call(service, "inspect", request.arguments()))
+                .toolCall(tool("decompiler_search_methods",
+                                "List or search declared methods in one class or a bounded package/class prefix from a server-local .class file, archive, or directory. Use name or nameRegex to filter and limit/offset to paginate.",
+                                memberSearchSchema("methods"), memberSearchOutputSchema(methodMemberSchema()), readOnlyAnnotations()),
+                        (exchange, request) -> call(service, "searchMethods", request.arguments()))
+                .toolCall(tool("decompiler_search_fields",
+                                "List or search declared fields in one class or a bounded package/class prefix from a server-local .class file, archive, or directory. Use name or nameRegex to filter and limit/offset to paginate.",
+                                memberSearchSchema("fields"), memberSearchOutputSchema(fieldMemberSchema()), readOnlyAnnotations()),
+                        (exchange, request) -> call(service, "searchFields", request.arguments()))
+                .toolCall(tool("decompiler_get_method_code",
+                                "Return only the decompiled Java body of one selected method. Vineflower is required; use a JVM descriptor to disambiguate overloads.",
+                                methodCodeSchema(), methodCodeOutputSchema(), readOnlyAnnotations()),
+                        (exchange, request) -> call(service, "methodCode", request.arguments()))
                 .toolCall(tool("decompiler_decompile_class",
                                 "Decompile one selected class or a bounded package/class prefix from a server-local input using Vineflower or Fernflower. For archives and directories, provide exactly one of className or classPrefix. The result includes a resultId for paginated reads.",
                                 decompileSchema(), decompileOutputSchema(), decompileAnnotations()),
@@ -145,6 +157,9 @@ public final class Main {
         try {
             Object result = switch (operation) {
                 case "inspect" -> service.inspectInput(arguments == null ? Map.of() : arguments);
+                case "searchMethods" -> service.searchMethods(arguments == null ? Map.of() : arguments);
+                case "searchFields" -> service.searchFields(arguments == null ? Map.of() : arguments);
+                case "methodCode" -> service.getMethodCode(arguments == null ? Map.of() : arguments);
                 case "decompile" -> service.decompile(arguments == null ? Map.of() : arguments);
                 case "read" -> service.readResult(arguments == null ? Map.of() : arguments);
                 case "capabilities" -> service.capabilities();
@@ -199,6 +214,52 @@ public final class Main {
                                 "description", "Maximum class entries to return; defaults to 20.")),
                 "required", List.of("source"),
                 "additionalProperties", false);
+    }
+
+    static Map<String, Object> memberSearchSchema(String memberKind) {
+        Map<String, Object> properties = new LinkedHashMap<>();
+        properties.put("source", Map.of("type", "string", "minLength", 1,
+                "description", "Absolute or working-directory-relative server-local path to a .class file, archive, or directory below an allowed root."));
+        properties.put("className", Map.of("type", "string", "minLength", 1,
+                "description", "Exact fully qualified class name, such as com.example.App. Use this or classPrefix, never both."));
+        properties.put("classPrefix", Map.of("type", "string", "minLength", 1,
+                "description", "Package or bounded class prefix, such as com.example.service. Use this or className, never both."));
+        properties.put("name", Map.of("type", "string", "minLength", 1,
+                "description", "Optional exact " + memberKind.substring(0, memberKind.length() - 1) + " name filter."));
+        properties.put("nameRegex", Map.of("type", "string", "minLength", 1,
+                "description", "Optional RE2-compatible regular expression matched with find() against " + memberKind.substring(0, memberKind.length() - 1) + " names."));
+        properties.put("offset", Map.of("type", "integer", "minimum", 0,
+                "description", "Zero-based result offset for pagination."));
+        properties.put("limit", Map.of("type", "integer", "minimum", 1, "maximum", 500,
+                "description", "Maximum " + memberKind + " to return; defaults to 100."));
+        return Map.of(
+                "type", "object",
+                "properties", properties,
+                "required", List.of("source"),
+                "additionalProperties", false,
+                "not", Map.of("required", List.of("className", "classPrefix")),
+                "allOf", List.of(Map.of("not", Map.of("required", List.of("name", "nameRegex")))));
+    }
+
+    static Map<String, Object> methodCodeSchema() {
+        Map<String, Object> properties = new LinkedHashMap<>();
+        properties.put("backend", Map.of("type", "string", "enum", List.of("vineflower"),
+                "description", "Vineflower is required because Fernflower does not support method-only decompilation."));
+        properties.put("source", Map.of("type", "string", "minLength", 1,
+                "description", "Absolute or working-directory-relative server-local path to a .class file, archive, or directory below an allowed root."));
+        properties.put("libraries", Map.of("type", "array", "description", "Optional server-local dependency archives used to resolve referenced classes.",
+                "items", Map.of("type", "string", "minLength", 1)));
+        properties.put("className", Map.of("type", "string", "minLength", 1,
+                "description", "Exact fully qualified class name. Required for archive and directory inputs."));
+        properties.put("methodName", Map.of("type", "string", "minLength", 1,
+                "description", "Exact JVM method name. Constructors, static initializers, abstract methods, and native methods are listed by the search tools but are not supported by this method-only tool."));
+        properties.put("descriptor", Map.of("type", "string", "minLength", 1,
+                "description", "Optional JVM method descriptor, such as (Ljava/lang/String;)V. Required when methodName is overloaded."));
+        properties.put("options", optionsSchema());
+        properties.put("maxOutputChars", Map.of("type", "integer", "minimum", 1_000, "maximum", 2_000_000,
+                "description", "Maximum decompiled output characters; defaults to the server limit."));
+        return Map.of("type", "object", "properties", properties,
+                "required", List.of("backend", "source", "methodName"), "additionalProperties", false);
     }
 
     static Map<String, Object> decompileSchema() {
@@ -301,6 +362,65 @@ public final class Main {
                 List.of("resultId", "backend", "version", "offset", "content", "hasMore", "nextOffset"));
     }
 
+    static Map<String, Object> memberSearchOutputSchema(Map<String, Object> memberSchema) {
+        return objectSchema(Map.of(
+                "source", Map.of("type", "string"),
+                "classesScanned", Map.of("type", "integer"),
+                "totalMatches", Map.of("type", "integer"),
+                "matches", Map.of("type", "array", "items", memberSchema),
+                "hasMore", Map.of("type", "boolean"),
+                "nextOffset", nullableIntegerSchema()),
+                List.of("source", "classesScanned", "totalMatches", "matches", "hasMore", "nextOffset"));
+    }
+
+    static Map<String, Object> methodCodeOutputSchema() {
+        return objectSchema(Map.of(
+                "resultId", Map.of("type", "string"),
+                "backend", Map.of("type", "string"),
+                "version", Map.of("type", "string"),
+                "source", Map.of("type", "string"),
+                "className", Map.of("type", "string"),
+                "methodName", Map.of("type", "string"),
+                "descriptor", Map.of("type", "string"),
+                "content", Map.of("type", "string"),
+                "warnings", Map.of("type", "array", "items", Map.of("type", "string")),
+                "truncated", Map.of("type", "boolean")),
+                List.of("resultId", "backend", "version", "source", "className", "methodName", "descriptor", "content", "warnings", "truncated"));
+    }
+
+    static Map<String, Object> methodMemberSchema() {
+        Map<String, Object> properties = new LinkedHashMap<>();
+        properties.put("className", Map.of("type", "string"));
+        properties.put("name", Map.of("type", "string"));
+        properties.put("descriptor", Map.of("type", "string"));
+        properties.put("signature", nullableStringSchema());
+        properties.put("exceptions", Map.of("type", "array", "items", Map.of("type", "string")));
+        properties.put("access", Map.of("type", "integer"));
+        properties.put("modifiers", Map.of("type", "string"));
+        properties.put("constructor", Map.of("type", "boolean"));
+        properties.put("staticInitializer", Map.of("type", "boolean"));
+        properties.put("synthetic", Map.of("type", "boolean"));
+        properties.put("bridge", Map.of("type", "boolean"));
+        return objectSchema(properties,
+                List.of("className", "name", "descriptor", "signature", "exceptions", "access", "modifiers",
+                        "constructor", "staticInitializer", "synthetic", "bridge"));
+    }
+
+    static Map<String, Object> fieldMemberSchema() {
+        return objectSchema(Map.of(
+                "className", Map.of("type", "string"),
+                "name", Map.of("type", "string"),
+                "descriptor", Map.of("type", "string"),
+                "signature", nullableStringSchema(),
+                "constantValue", Map.of("type", List.of("string", "number", "boolean", "null")),
+                "access", Map.of("type", "integer"),
+                "modifiers", Map.of("type", "string"),
+                "synthetic", Map.of("type", "boolean"),
+                "enumConstant", Map.of("type", "boolean")),
+                List.of("className", "name", "descriptor", "signature", "constantValue", "access", "modifiers",
+                        "synthetic", "enumConstant"));
+    }
+
     private static Map<String, Object> capabilitiesOutputSchema() {
         Map<String, Object> backendSchema = objectSchema(Map.of(
                 "version", Map.of("type", "string"),
@@ -354,6 +474,10 @@ public final class Main {
 
     private static Map<String, Object> nullableIntegerSchema() {
         return Map.of("type", List.of("integer", "null"));
+    }
+
+    private static Map<String, Object> nullableStringSchema() {
+        return Map.of("type", List.of("string", "null"));
     }
 
     private static McpSchema.ToolAnnotations readOnlyAnnotations() {
