@@ -41,6 +41,11 @@ class DiscoverabilityContractTest {
         assertRequired(Main.methodCodeOutputSchema(), List.of(
                 "resultId", "backend", "version", "source", "className", "methodName", "descriptor",
                 "content", "warnings", "truncated"));
+        assertEquals("object", Main.inspectOutputSchema().get("type"));
+        assertEquals("object", Main.decompileOutputSchema().get("type"));
+        assertEquals("object", Main.readResultOutputSchema().get("type"));
+        assertEquals("object", Main.memberSearchOutputSchema(Main.methodMemberSchema()).get("type"));
+        assertEquals("object", Main.methodCodeOutputSchema().get("type"));
     }
 
     @Test

@@ -148,7 +148,7 @@ public final class Main {
                                        McpSchema.ToolAnnotations annotations) {
         return McpSchema.Tool.builder(name, inputSchema)
                 .description(description)
-                .outputSchema(toolOutputSchema(outputSchema))
+                .outputSchema(outputSchema)
                 .annotations(annotations)
                 .build();
     }
@@ -453,19 +453,6 @@ public final class Main {
         properties.put("workflow", Map.of("type", "array", "items", Map.of("type", "string")));
         return objectSchema(properties,
                 List.of("backends", "backendFeatures", "workers", "allowedRoots", "limits", "workflow"));
-    }
-
-    private static Map<String, Object> toolOutputSchema(Map<String, Object> successSchema) {
-        return Map.of(
-                "oneOf", List.of(successSchema, errorOutputSchema()),
-                "description", "Successful tool output or a structured validation/worker error.");
-    }
-
-    private static Map<String, Object> errorOutputSchema() {
-        return objectSchema(Map.of(
-                "errorCode", Map.of("type", "string"),
-                "message", Map.of("type", "string")),
-                List.of("errorCode", "message"));
     }
 
     private static Map<String, Object> objectSchema(Map<String, Object> properties, List<String> required) {
